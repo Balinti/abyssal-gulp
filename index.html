@@ -1,0 +1,1197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Abyssal Gulp - Free HTML5 Game</title>
+  <meta name="description" content="Play Abyssal Gulp - Tap to open or close your anglerfish jaw and swallow only fully-grown drifting orbs.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0a1a">
+  <meta property="og:title" content="Abyssal Gulp - Free HTML5 Game">
+  <meta property="og:description" content="Pulse your lure to ripen and catch bioluminescent orbs from the abyss. How deep can you go?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/abyssal-gulp/">
+  <meta property="og:image" content="https://balinti.github.io/abyssal-gulp/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Abyssal Gulp - Free HTML5 Game">
+  <meta name="twitter:description" content="Pulse your lure to ripen and catch bioluminescent orbs from the abyss.">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #000;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100dvh;
+      max-height: 750px;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+    #toast {
+      position: absolute;
+      bottom: 80px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,255,200,0.15);
+      border: 1px solid rgba(0,255,200,0.4);
+      color: #00ffc8;
+      padding: 8px 18px;
+      border-radius: 20px;
+      font-size: 13px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.3s;
+      white-space: nowrap;
+    }
+    #toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="toast">Copied to clipboard!</div>
+</div>
+<script>
+(function(){
+'use strict';
+
+// ── CANVAS SETUP ─────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.scale(DPR, DPR);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+const JAW_X_RATIO = 0.12;    // anglerfish jaw anchor X
+const JAW_Y_RATIO = 0.5;
+const LURE_REST_OFFSET_X = 0.06; // lure rest position relative to jaw
+const LURE_REST_OFFSET_Y = -0.12;
+const ORB_R = 18;
+const HAZARD_R = 20;
+const PULSE_MAX_R = 160;
+const PULSE_SPEED = 5;
+const RIPENESS_PER_PULSE = 0.37;
+const RIPE_DECAY_RATE = 0.008;  // per frame (starts at Dim phase)
+const FRENZY_THRESHOLD = 5;
+const FRENZY_DURATION = 180;    // frames
+const NEAR_MISS_DIST = 28;
+
+const PHASES = [
+  { name:'DAWN',  minScore:0,  lanes:2, spawnInterval:130, driftSpeed:1.2, decayActive:false, mimicHazard:false, decoyOrbs:false },
+  { name:'DIM',   minScore:13, lanes:3, spawnInterval:110, driftSpeed:1.5, decayActive:true,  mimicHazard:false, decoyOrbs:false },
+  { name:'DEEP',  minScore:29, lanes:4, spawnInterval:95,  driftSpeed:1.9, decayActive:true,  mimicHazard:true,  decoyOrbs:false },
+  { name:'ABYSS', minScore:56, lanes:5, spawnInterval:78,  driftSpeed:2.4, decayActive:true,  mimicHazard:true,  decoyOrbs:false },
+  { name:'VOID',  minScore:86, lanes:5, spawnInterval:62,  driftSpeed:2.9, decayActive:true,  mimicHazard:true,  decoyOrbs:true  },
+];
+
+// ── STATE ─────────────────────────────────────────────────────────────────────
+let state = 'start';
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('abyssal_best') || '0');
+let lives = 3;
+let frame = 0;
+let hue = 180;
+let shakeFrames = 0, shakePow = 0;
+let streakCount = 0;
+let frenzyFrames = 0;
+let phaseIndex = 0;
+let spawnTimer = 0;
+let challengeTarget = 0;
+
+// Lure spring physics
+let lure = { x:0, y:0, vx:0, vy:0, restX:0, restY:0 };
+let pulseRings = [];  // { x, y, r, maxR, type:'normal'|'chain'|'miss', alpha }
+let orbs = [];         // { x, y, lane, ripeness, type:'normal'|'dark'|'decoy', vx, pulseHits, decaying, magnetized, magnetVx, magnetVy }
+let particles = [];    // { x, y, vx, vy, life, maxLife, r, color, type }
+let floatTexts = [];   // { x, y, vy, text, color, life, maxLife, size }
+let bgSpecks = [];
+let jawAnim = 0;       // jaw chomp 0→1→0
+
+// ── URL PARAM ─────────────────────────────────────────────────────────────────
+(function parseChallenge(){
+  const p = new URLSearchParams(location.search);
+  const t = parseInt(p.get('target') || '0');
+  if(t > 0) challengeTarget = t;
+})();
+
+// ── INIT BG SPECKS ────────────────────────────────────────────────────────────
+function initSpecks() {
+  bgSpecks = [];
+  for(let i=0;i<45;i++){
+    bgSpecks.push({
+      x: Math.random()*W,
+      y: Math.random()*H,
+      r: Math.random()*1.5+0.3,
+      vy: Math.random()*0.2+0.05,
+      alpha: Math.random()*0.18+0.04
+    });
+  }
+}
+
+// ── GAME INIT ─────────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0; lives = 3; frame = 0;
+  hue = 180; shakeFrames = 0; shakePow = 0;
+  streakCount = 0; frenzyFrames = 0;
+  phaseIndex = 0; spawnTimer = 0;
+  orbs = []; pulseRings = []; particles = []; floatTexts = [];
+  jawAnim = 0;
+  initLureRest();
+  lure.x = lure.restX; lure.y = lure.restY;
+  lure.vx = 0; lure.vy = 0;
+  initSpecks();
+}
+
+function initLureRest() {
+  lure.restX = W * JAW_X_RATIO + W * LURE_REST_OFFSET_X;
+  lure.restY = H * JAW_Y_RATIO + H * LURE_REST_OFFSET_Y;
+}
+
+// ── PHASE ─────────────────────────────────────────────────────────────────────
+function getPhase() {
+  let p = PHASES[0];
+  for(let i=0;i<PHASES.length;i++){
+    if(score >= PHASES[i].minScore) p = PHASES[i];
+    else break;
+  }
+  return p;
+}
+
+// ── ORB SPAWN ─────────────────────────────────────────────────────────────────
+function spawnOrb() {
+  const ph = getPhase();
+  const laneCount = ph.lanes;
+  const marginTop = H * 0.12;
+  const marginBot = H * 0.88;
+  const laneH = (marginBot - marginTop) / laneCount;
+  const lane = Math.floor(Math.random() * laneCount);
+  const y = marginTop + lane * laneH + laneH / 2 + (Math.random()-0.5)*laneH*0.4;
+
+  // Hazard probability scales with phase
+  const hazardChance = [0.12, 0.18, 0.24, 0.30, 0.35][phaseIndex] || 0.12;
+  const decoyChance  = ph.decoyOrbs ? 0.12 : 0;
+  const roll = Math.random();
+  let type = 'normal';
+  if(roll < hazardChance) type = 'dark';
+  else if(roll < hazardChance + decoyChance) type = 'decoy';
+
+  const speed = ph.driftSpeed * (0.85 + Math.random()*0.3) * (frenzyFrames>0 ? 0.75 : 1);
+
+  orbs.push({
+    x: W + ORB_R + 10,
+    y,
+    lane,
+    ripeness: 0,
+    type,
+    vx: -speed,
+    pulseHits: 0,
+    decaying: false,
+    magnetized: false,
+    magnetVx: 0, magnetVy: 0,
+    age: 0,
+    decoyPulsePhase: Math.random()*Math.PI*2  // for decoy stutter effect
+  });
+}
+
+// ── PULSE FIRE ────────────────────────────────────────────────────────────────
+function firePulse(tapX, tapY) {
+  // Snap lure to tap Y (clamped), spring offset
+  const clampedY = Math.max(H*0.08, Math.min(H*0.92, tapY));
+  const snapStrength = 1.3 + (frenzyFrames>0 ? 0.4 : 0);
+  lure.vx = (tapX*0.3 - lure.x) * 0.3;
+  lure.vy = (clampedY - lure.y) * snapStrength;
+  // Overshoot
+  lure.x += lure.vx * 1.5;
+  lure.y += lure.vy * 0.5;
+
+  const pulseX = lure.x;
+  const pulseY = lure.y;
+
+  const maxR = frenzyFrames > 0 ? PULSE_MAX_R * 1.4 : PULSE_MAX_R;
+
+  pulseRings.push({
+    x: pulseX, y: pulseY,
+    r: 8, maxR,
+    type: 'normal',
+    alpha: 1,
+    hitOrbs: new Set()
+  });
+}
+
+// ── MAGNETIZE: fly orb to jaw ─────────────────────────────────────────────────
+function magnetizeOrb(orb) {
+  orb.magnetized = true;
+  orb.decaying = false;
+}
+
+// ── PARTICLES ─────────────────────────────────────────────────────────────────
+function spawnParticles(x, y, count, colors, minSpeed, maxSpeed, life, type='dot') {
+  for(let i=0;i<count;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = minSpeed + Math.random()*(maxSpeed-minSpeed);
+    particles.push({
+      x, y,
+      vx: Math.cos(ang)*spd,
+      vy: Math.sin(ang)*spd,
+      life, maxLife:life,
+      r: 1.5+Math.random()*3,
+      color: colors[Math.floor(Math.random()*colors.length)],
+      type
+    });
+  }
+}
+
+function spawnInkSplash(x, y) {
+  for(let i=0;i<22;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = 1.5+Math.random()*5;
+    particles.push({
+      x, y,
+      vx: Math.cos(ang)*spd,
+      vy: Math.sin(ang)*spd,
+      life: 35+Math.random()*25,
+      maxLife: 60,
+      r: 2+Math.random()*5,
+      color: `hsl(${200+Math.random()*40},30%,${5+Math.random()*15}%)`,
+      type: 'ink'
+    });
+  }
+}
+
+function floatText(x, y, text, color, size) {
+  floatTexts.push({ x, y, vy:-1.4, text, color, life:55, maxLife:55, size: size||18 });
+}
+
+// ── UPDATE ────────────────────────────────────────────────────────────────────
+function update() {
+  frame++;
+  hue = (hue + 0.15) % 360;
+
+  if(state !== 'playing') return;
+
+  // Phase update
+  const newPhase = PHASES.indexOf(getPhase());
+  if(newPhase !== phaseIndex) {
+    phaseIndex = newPhase;
+    floatText(W/2, H*0.35, PHASES[phaseIndex].name+'!', '#ffe066', 26);
+  }
+
+  // Lure spring physics
+  initLureRest();
+  const kx = 0.18, ky = 0.18, damp = 0.72;
+  lure.vx += (lure.restX - lure.x) * kx;
+  lure.vy += (lure.restY - lure.y) * ky;
+  lure.vx *= damp;
+  lure.vy *= damp;
+  lure.x += lure.vx;
+  lure.y += lure.vy;
+
+  // Jaw chomp decay
+  jawAnim *= 0.82;
+
+  // Frenzy
+  if(frenzyFrames > 0) frenzyFrames--;
+
+  // Spawn
+  const ph = getPhase();
+  spawnTimer++;
+  if(spawnTimer >= ph.spawnInterval) {
+    spawnOrb();
+    spawnTimer = 0;
+  }
+
+  // Orbs
+  const jawX = W * JAW_X_RATIO;
+  const jawY = H * JAW_Y_RATIO;
+
+  for(let i = orbs.length-1; i>=0; i--) {
+    const o = orbs[i];
+    o.age++;
+
+    if(o.magnetized) {
+      // Fly toward jaw
+      const dx = jawX - o.x;
+      const dy = jawY - o.y;
+      const dist = Math.sqrt(dx*dx+dy*dy);
+      const spd = 12 + (dist*0.15);
+      o.x += (dx/dist)*spd;
+      o.y += (dy/dist)*spd;
+
+      // Ghost trail
+      if(frame%2===0) {
+        particles.push({
+          x: o.x, y: o.y,
+          vx:(Math.random()-0.5)*0.5, vy:(Math.random()-0.5)*0.5,
+          life:12, maxLife:12,
+          r:ORB_R*0.7,
+          color:`hsla(180,100%,70%,0.35)`,
+          type:'ghost'
+        });
+      }
+
+      if(dist < 20) {
+        // Caught!
+        score++;
+        if(score > bestScore) {
+          bestScore = score;
+          localStorage.setItem('abyssal_best', bestScore);
+        }
+        streakCount++;
+        jawAnim = 1;
+
+        const mult = frenzyFrames>0 ? 2 : 1;
+        floatText(o.x, o.y-20, '+'+mult, '#00ffc8', mult>1?26:18);
+
+        spawnParticles(jawX, jawY, 10,
+          ['#00ffc8','#00e8ff','#7fffff','#ffffff'],
+          2, 7, 30);
+
+        if(streakCount>=FRENZY_THRESHOLD && frenzyFrames<=0) {
+          frenzyFrames = FRENZY_DURATION;
+          floatText(W/2, H*0.4, 'FRENZY!', '#ffe066', 30);
+          spawnParticles(W/2, H/2, 25, ['#ffe066','#ffb700','#00ffc8'], 3, 10, 40);
+        }
+
+        orbs.splice(i,1);
+        continue;
+      }
+    } else {
+      // Normal drift
+      o.x += o.vx * (frenzyFrames>0 ? 0.75 : 1);
+
+      // Ripeness decay (Dim phase+)
+      if(ph.decayActive && o.ripeness >= 0.5 && !o.magnetized && o.type==='normal') {
+        o.ripeness -= RIPE_DECAY_RATE;
+        if(o.ripeness < 0) o.ripeness = 0;
+      }
+
+      // Off-screen left → miss, break streak
+      if(o.x < -ORB_R - 20) {
+        if(o.type==='normal' && o.ripeness>=1) {
+          // Missed ripe orb
+          streakCount = 0;
+        }
+        orbs.splice(i,1);
+        continue;
+      }
+    }
+  }
+
+  // Pulse rings
+  for(let i=pulseRings.length-1; i>=0; i--) {
+    const ring = pulseRings[i];
+    ring.r += PULSE_SPEED * (frenzyFrames>0 ? 1.3 : 1);
+    ring.alpha = Math.max(0, 1 - ring.r / ring.maxR);
+
+    let chainCount = 0;
+
+    for(let j=orbs.length-1; j>=0; j--) {
+      const o = orbs[j];
+      if(ring.hitOrbs.has(j)) continue;
+      if(o.magnetized) continue;
+
+      const dx = o.x - ring.x;
+      const dy = o.y - ring.y;
+      const dist = Math.sqrt(dx*dx+dy*dy);
+      const hitDist = ORB_R + 6;
+
+      if(Math.abs(dist - ring.r) < hitDist) {
+        ring.hitOrbs.add(j);
+
+        if(o.type === 'dark') {
+          // DETONATION
+          detonateHazard(o, j);
+          ring.type = 'miss';
+        } else if(o.type === 'decoy' && o.ripeness >= 0.9) {
+          // Decoy trap
+          detonateHazard(o, j);
+          ring.type = 'miss';
+        } else {
+          // Advance ripeness
+          o.ripeness = Math.min(1, o.ripeness + RIPENESS_PER_PULSE);
+          o.pulseHits++;
+
+          if(o.ripeness >= 1) {
+            // MAGNETIZE
+            magnetizeOrb(o);
+            chainCount++;
+            ring.type = 'chain';
+            spawnParticles(o.x, o.y, 8,
+              ['#00ffc8','#fff','#ffe066'], 2, 6, 25);
+          } else {
+            // Pulse growth spark
+            spawnParticles(o.x, o.y, 4,
+              ['#00ffc8','#7fffff'], 1, 4, 18);
+          }
+        }
+      }
+    }
+
+    // Near-miss hazard check
+    for(const o of orbs) {
+      if(o.type !== 'dark') continue;
+      const dx = o.x - ring.x;
+      const dy = o.y - ring.y;
+      const dist = Math.sqrt(dx*dx+dy*dy);
+      const nearMiss = Math.abs(dist - ring.r);
+      if(nearMiss > hitDist && nearMiss < NEAR_MISS_DIST) {
+        if(!ring.nearMissGiven) {
+          ring.nearMissGiven = true;
+          score++;
+          floatText(o.x, o.y-30, 'NEAR MISS!', '#ffe066', 16);
+        }
+      }
+    }
+
+    if(chainCount >= 2) {
+      shakeFrames = 4; shakePow = 2;
+      floatText(ring.x, ring.y-30, 'CHAIN x'+chainCount+'!', '#ffe066', 22);
+    }
+
+    if(ring.r >= ring.maxR) {
+      pulseRings.splice(i,1);
+    }
+  }
+
+  // Particles
+  for(let i=particles.length-1; i>=0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.07;
+    p.vx *= 0.97;
+    p.life--;
+    if(p.life<=0) particles.splice(i,1);
+  }
+
+  // Float texts
+  for(let i=floatTexts.length-1; i>=0; i--) {
+    const t = floatTexts[i];
+    t.y += t.vy;
+    t.life--;
+    if(t.life<=0) floatTexts.splice(i,1);
+  }
+
+  // BG specks
+  for(const s of bgSpecks) {
+    s.y += s.vy;
+    if(s.y > H) { s.y = -2; s.x = Math.random()*W; }
+  }
+
+  // Shake
+  if(shakeFrames>0) shakeFrames--;
+}
+
+function detonateHazard(o, idx) {
+  shakeFrames = 6; shakePow = 4;
+  lives--;
+  streakCount = 0;
+  if(frenzyFrames>0) frenzyFrames = 0;
+  spawnInkSplash(o.x, o.y);
+  floatText(o.x, o.y-25, 'DETONATION!', '#ff4444', 18);
+  orbs.splice(idx, 1);
+  if(lives <= 0) {
+    state = 'gameover';
+    shakeFrames = 12; shakePow = 6;
+  }
+}
+
+// ── DRAW ──────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.save();
+
+  // Screen shake
+  if(shakeFrames>0) {
+    ctx.translate(
+      (Math.random()-0.5)*shakePow*2,
+      (Math.random()-0.5)*shakePow*2
+    );
+  }
+
+  // Background gradient
+  const bg = ctx.createLinearGradient(0,0,W,0);
+  bg.addColorStop(0, '#060818');
+  bg.addColorStop(1, '#010208');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0,0,W,H);
+
+  // Frenzy overlay
+  if(frenzyFrames>0) {
+    ctx.fillStyle = `hsla(180,100%,50%,${0.04*(frenzyFrames/FRENZY_DURATION)})`;
+    ctx.fillRect(0,0,W,H);
+  }
+
+  // BG specks
+  for(const s of bgSpecks) {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI*2);
+    ctx.fillStyle = `rgba(0,200,255,${s.alpha})`;
+    ctx.fill();
+  }
+
+  if(state === 'start') {
+    drawStartScreen();
+  } else if(state === 'playing') {
+    drawGame();
+  } else if(state === 'gameover') {
+    drawGame();
+    drawGameOver();
+  }
+
+  ctx.restore();
+}
+
+function drawGame() {
+  const jawX = W * JAW_X_RATIO;
+  const jawY = H * JAW_Y_RATIO;
+
+  // Draw anglerfish silhouette
+  drawAnglerfish(jawX, jawY);
+
+  // Draw pulse rings
+  for(const ring of pulseRings) {
+    if(ring.type === 'chain') {
+      ctx.strokeStyle = `rgba(255,200,0,${ring.alpha*0.9})`;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = '#ffe066';
+      ctx.shadowBlur = 12;
+    } else if(ring.type === 'miss') {
+      ctx.strokeStyle = `rgba(150,150,150,${ring.alpha*0.6})`;
+      ctx.lineWidth = 1.5;
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.strokeStyle = `rgba(0,255,200,${ring.alpha*0.85})`;
+      ctx.lineWidth = 2;
+      ctx.shadowColor = '#00ffc8';
+      ctx.shadowBlur = 8 * ring.alpha;
+    }
+    ctx.beginPath();
+    ctx.arc(ring.x, ring.y, ring.r, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Glow trail (smaller inner ring)
+    if(ring.type !== 'miss' && ring.r > 12) {
+      ctx.strokeStyle = ctx.strokeStyle.replace(/[\d.]+\)$/, `${ring.alpha*0.3})`);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(ring.x, ring.y, ring.r-6, 0, Math.PI*2);
+      ctx.stroke();
+    }
+  }
+
+  // Draw orbs
+  for(const o of orbs) {
+    drawOrb(o);
+  }
+
+  // Lure tether line
+  drawLureTether(jawX, jawY);
+
+  // Particles
+  for(const p of particles) {
+    const alpha = p.life / p.maxLife;
+    if(p.type === 'ghost') {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+      ctx.fillStyle = p.color;
+      ctx.fill();
+    } else if(p.type === 'ink') {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (1 + (1-alpha)*0.5), 0, Math.PI*2);
+      ctx.fillStyle = p.color.replace(')', `,${alpha})`).replace('hsl(', 'hsla(');
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * alpha + 0.5, 0, Math.PI*2);
+      ctx.fillStyle = p.color.includes('hsla') ? p.color : p.color;
+      ctx.globalAlpha = alpha;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Float texts
+  for(const t of floatTexts) {
+    const alpha = t.life / t.maxLife;
+    ctx.globalAlpha = alpha;
+    ctx.font = `bold ${t.size}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = t.color;
+    ctx.shadowColor = t.color;
+    ctx.shadowBlur = 8;
+    ctx.fillText(t.text, t.x, t.y);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  // HUD
+  drawHUD(jawX, jawY);
+
+  // Red vignette on hit
+  if(shakeFrames > 2) {
+    const vign = ctx.createRadialGradient(W/2,H/2,H*0.25,W/2,H/2,H*0.75);
+    vign.addColorStop(0,'rgba(255,0,0,0)');
+    vign.addColorStop(1,`rgba(200,0,0,${0.35*(shakeFrames/6)})`);
+    ctx.fillStyle = vign;
+    ctx.fillRect(0,0,W,H);
+  }
+}
+
+function drawAnglerfish(jawX, jawY) {
+  const chomp = jawAnim;
+
+  ctx.save();
+  ctx.translate(jawX, jawY);
+
+  // Body
+  const bodyGrad = ctx.createRadialGradient(-10,0,0,-10,0,60);
+  bodyGrad.addColorStop(0,'#1a2a4a');
+  bodyGrad.addColorStop(1,'#06090f');
+  ctx.beginPath();
+  ctx.ellipse(-30,0,70,45,0,0,Math.PI*2);
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+
+  // Belly highlight
+  ctx.beginPath();
+  ctx.ellipse(-20,5,35,18,0.15,0,Math.PI*2);
+  ctx.fillStyle = 'rgba(0,150,200,0.07)';
+  ctx.fill();
+
+  // Top jaw
+  const topAngle = -0.45 - chomp*0.3;
+  ctx.beginPath();
+  ctx.save();
+  ctx.rotate(topAngle*0.5);
+  ctx.moveTo(0,0);
+  ctx.bezierCurveTo(20,-8,30,-18,40+chomp*8,-20+chomp*12);
+  ctx.bezierCurveTo(30,-10,20,-4,0,0);
+  ctx.fillStyle = '#0d1f35';
+  ctx.fill();
+  // Top teeth
+  for(let t=0;t<4;t++){
+    const tx = 12+t*8;
+    const ty = -8 - t*2 + (t%2)*3;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx+3, ty-9);
+    ctx.lineTo(tx+6, ty);
+    ctx.fillStyle = '#c8f0ff';
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Bottom jaw
+  ctx.beginPath();
+  ctx.save();
+  ctx.rotate(chomp*0.25);
+  ctx.moveTo(0,0);
+  ctx.bezierCurveTo(20,8,30,18,40+chomp*8,20-chomp*12);
+  ctx.bezierCurveTo(30,10,20,4,0,0);
+  ctx.fillStyle = '#0d1f35';
+  ctx.fill();
+  // Bottom teeth
+  for(let t=0;t<3;t++){
+    const tx = 16+t*9;
+    const ty = 7 + t*2 - (t%2)*2;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx+3, ty+8);
+    ctx.lineTo(tx+6, ty);
+    ctx.fillStyle = '#c8f0ff';
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Eye
+  ctx.beginPath();
+  ctx.arc(-15,-8,8,0,Math.PI*2);
+  ctx.fillStyle = '#0a1525';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(-15,-8,6,0,Math.PI*2);
+  ctx.fillStyle = '#1a3a6a';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(-13,-10,2.5,0,Math.PI*2);
+  ctx.fillStyle = '#5af';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(-12,-11,1,0,Math.PI*2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+
+  // Lure stalk
+  const lureLocalX = lure.x - jawX;
+  const lureLocalY = lure.y - jawY;
+  ctx.beginPath();
+  ctx.moveTo(-5,-30);
+  ctx.quadraticCurveTo(lureLocalX*0.3, lureLocalY*0.5, lureLocalX, lureLocalY);
+  ctx.strokeStyle = `rgba(0,220,180,0.6)`;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4,4]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Lure bulb glow
+  const lureglow = Math.sin(frame*0.15)*0.3+0.7;
+  ctx.shadowColor = '#00ffc8';
+  ctx.shadowBlur = 14*lureglow * (frenzyFrames>0?2:1);
+  ctx.beginPath();
+  ctx.arc(lureLocalX, lureLocalY, 5+lureglow*2, 0, Math.PI*2);
+  const lureg = ctx.createRadialGradient(lureLocalX,lureLocalY,0,lureLocalX,lureLocalY,8);
+  lureg.addColorStop(0,'rgba(255,255,255,0.95)');
+  lureg.addColorStop(0.4,'rgba(0,255,200,0.8)');
+  lureg.addColorStop(1,'rgba(0,200,180,0)');
+  ctx.fillStyle = lureg;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.restore();
+}
+
+function drawLureTether(jawX, jawY) {
+  // already drawn in drawAnglerfish
+}
+
+function drawOrb(o) {
+  const r = ORB_R;
+  const ripe = o.ripeness;
+
+  if(o.type === 'dark') {
+    // Hazard: ink dark pulsing sphere
+    const pulse = Math.sin(frame*0.12)*0.15+0.85;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, r*pulse, 0, Math.PI*2);
+    const dg = ctx.createRadialGradient(o.x,o.y,0,o.x,o.y,r*pulse);
+    dg.addColorStop(0,'#1a0a2a');
+    dg.addColorStop(0.6,'#070310');
+    dg.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = dg;
+    ctx.fill();
+    // Dark outline
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, r*pulse, 0, Math.PI*2);
+    ctx.strokeStyle = `rgba(80,0,120,${0.6+pulse*0.2})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // Hazard glyph: X
+    ctx.strokeStyle = `rgba(150,0,50,0.7)`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(o.x-6,o.y-6); ctx.lineTo(o.x+6,o.y+6);
+    ctx.moveTo(o.x+6,o.y-6); ctx.lineTo(o.x-6,o.y+6);
+    ctx.stroke();
+    return;
+  }
+
+  if(o.type === 'decoy') {
+    // Decoy: looks ripe but stutters
+    const stutterOn = Math.floor(frame*0.25)%3 !== 0;
+    const fakePulse = stutterOn ? Math.sin(frame*0.22)*0.25+0.75 : 0.5;
+    ctx.shadowColor = `hsl(${40},100%,60%)`;
+    ctx.shadowBlur = 18 * fakePulse;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, r, 0, Math.PI*2);
+    const dg = ctx.createRadialGradient(o.x,o.y,0,o.x,o.y,r);
+    dg.addColorStop(0,`hsla(40,100%,90%,${0.95*fakePulse})`);
+    dg.addColorStop(0.4,`hsla(40,90%,60%,${0.8*fakePulse})`);
+    dg.addColorStop(0.75,`hsla(30,80%,35%,${0.5})`);
+    dg.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = dg;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    // Stutter line overlay
+    if(!stutterOn) {
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, r*0.5, 0, Math.PI*2);
+      ctx.strokeStyle = 'rgba(255,100,0,0.4)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    return;
+  }
+
+  // Normal orb — 4 ripeness stages
+  let col0, col1, col2, glow, glowB;
+  if(ripe < 0.33) {
+    // Dim
+    col0 = `rgba(0,40,80,0.9)`;
+    col1 = `rgba(0,20,50,0.7)`;
+    col2 = `rgba(0,5,20,0)`;
+    glow = 0; glowB = 0;
+  } else if(ripe < 0.66) {
+    // Glowing
+    const t = (ripe-0.33)/0.33;
+    col0 = `rgba(${Math.floor(t*80)},${200+Math.floor(t*55)},${200+Math.floor(t*55)},0.95)`;
+    col1 = `rgba(0,${100+Math.floor(t*100)},${120+Math.floor(t*80)},0.7)`;
+    col2 = `rgba(0,50,80,0)`;
+    glow = t*0.7; glowB = t*12;
+  } else if(ripe < 1.0) {
+    // Blazing
+    const t = (ripe-0.66)/0.34;
+    col0 = `rgba(255,255,255,${0.9+t*0.1})`;
+    col1 = `rgba(0,255,${180+Math.floor(t*75)},0.85)`;
+    col2 = `rgba(0,200,180,0)`;
+    const pls = Math.sin(frame*0.2)*0.3+0.7;
+    glow = 1; glowB = 18+t*10*pls;
+  } else {
+    // Fully ripe (ripe=1, about to be magnetized)
+    const pls = Math.sin(frame*0.3)*0.4+0.6;
+    col0 = `rgba(255,255,255,1)`;
+    col1 = `rgba(0,255,200,0.9)`;
+    col2 = `rgba(0,180,160,0)`;
+    glow = 1; glowB = 25*pls;
+  }
+
+  if(glow > 0) {
+    ctx.shadowColor = '#00ffc8';
+    ctx.shadowBlur = glowB;
+  }
+
+  ctx.beginPath();
+  ctx.arc(o.x, o.y, r, 0, Math.PI*2);
+  const g = ctx.createRadialGradient(o.x,o.y,0,o.x,o.y,r);
+  g.addColorStop(0, col0);
+  g.addColorStop(0.55, col1);
+  g.addColorStop(1, col2);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Ripeness ring outline
+  if(ripe > 0.15) {
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, r, -Math.PI/2, -Math.PI/2 + Math.PI*2*ripe);
+    ctx.strokeStyle = ripe>=1 ? '#00ffc8' : `rgba(0,255,200,${ripe*0.8})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // Pulse hit count dots
+  if(o.pulseHits > 0 && o.pulseHits < 4) {
+    for(let i=0;i<o.pulseHits;i++){
+      const ang = (i/4)*Math.PI*2 - Math.PI/2;
+      ctx.beginPath();
+      ctx.arc(o.x+Math.cos(ang)*(r+5), o.y+Math.sin(ang)*(r+5), 2.5, 0, Math.PI*2);
+      ctx.fillStyle = '#00ffc8';
+      ctx.fill();
+    }
+  }
+}
+
+function drawHUD(jawX, jawY) {
+  // Score
+  ctx.textAlign = 'right';
+  ctx.font = `bold ${frenzyFrames>0?28:22}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = frenzyFrames>0 ? '#ffe066' : '#e0f8ff';
+  ctx.shadowColor = frenzyFrames>0 ? '#ffe066' : '#00ffc8';
+  ctx.shadowBlur = frenzyFrames>0 ? 12 : 5;
+  ctx.fillText(score, W-16, 38);
+  ctx.shadowBlur = 0;
+
+  // Best
+  ctx.font = `12px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = 'rgba(0,200,180,0.5)';
+  ctx.fillText('BEST '+bestScore, W-16, 56);
+
+  // Phase
+  const ph = getPhase();
+  ctx.textAlign = 'left';
+  ctx.font = `11px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = 'rgba(0,200,180,0.4)';
+  ctx.fillText(ph.name, 14, 24);
+
+  // Lives
+  for(let i=0;i<3;i++){
+    ctx.beginPath();
+    ctx.arc(14+i*20, 42, 6, 0, Math.PI*2);
+    ctx.fillStyle = i < lives ? '#00ffc8' : 'rgba(0,255,200,0.15)';
+    ctx.shadowColor = '#00ffc8';
+    ctx.shadowBlur = i < lives ? 6 : 0;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // Streak / frenzy bar
+  if(streakCount > 0 && frenzyFrames <= 0) {
+    const barW = W*0.35;
+    const barH = 5;
+    const bx = W/2 - barW/2;
+    const by = H-20;
+    const prog = Math.min(streakCount/FRENZY_THRESHOLD,1);
+    ctx.fillStyle = 'rgba(0,200,180,0.15)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, barW, barH, 3);
+    ctx.fill();
+    ctx.fillStyle = '#00ffc8';
+    ctx.shadowColor = '#00ffc8';
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, barW*prog, barH, 3);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.textAlign = 'center';
+    ctx.font = `10px 'Segoe UI'`;
+    ctx.fillStyle = 'rgba(0,255,200,0.4)';
+    ctx.fillText('FRENZY', W/2, by-4);
+  }
+
+  // Frenzy countdown bar
+  if(frenzyFrames > 0) {
+    const barW = W*0.5;
+    const bx = W/2-barW/2;
+    const by = H-22;
+    const prog = frenzyFrames/FRENZY_DURATION;
+    ctx.fillStyle = 'rgba(255,200,0,0.15)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, barW, 6, 3);
+    ctx.fill();
+    ctx.fillStyle = '#ffe066';
+    ctx.shadowColor = '#ffe066';
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, barW*prog, 6, 3);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.textAlign = 'center';
+    ctx.font = `bold 10px 'Segoe UI'`;
+    ctx.fillStyle = '#ffe066';
+    ctx.fillText('⚡ FRENZY', W/2, by-5);
+  }
+
+  // Challenge banner
+  if(challengeTarget > 0 && state === 'playing') {
+    ctx.textAlign = 'center';
+    ctx.font = `11px 'Segoe UI'`;
+    ctx.fillStyle = 'rgba(255,200,0,0.7)';
+    const rem = challengeTarget - score;
+    if(rem > 0) ctx.fillText(`Beat ${challengeTarget} — ${rem} to go`, W/2, 22);
+    else {
+      ctx.fillStyle = '#ffe066';
+      ctx.fillText(`Challenge BEATEN! 🎉`, W/2, 22);
+    }
+  }
+}
+
+function drawStartScreen() {
+  // Title
+  ctx.textAlign = 'center';
+  const titleY = H*0.28;
+  ctx.font = `bold 42px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = '#00ffc8';
+  ctx.shadowColor = '#00ffc8';
+  ctx.shadowBlur = 20;
+  ctx.fillText('ABYSSAL', W/2, titleY);
+  ctx.shadowBlur = 0;
+  ctx.font = `bold 32px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = '#7fffff';
+  ctx.fillText('GULP', W/2, titleY+42);
+
+  // Subtitle
+  ctx.font = `13px 'Segoe UI'`;
+  ctx.fillStyle = 'rgba(0,200,180,0.6)';
+  ctx.fillText('Pulse your lure — ripen & catch orbs', W/2, titleY+78);
+
+  // Anglerfish silhouette
+  drawAnglerfish(W * JAW_X_RATIO, H * JAW_Y_RATIO);
+  drawGame();
+
+  // Instructions
+  const instY = H*0.62;
+  ctx.font = `12px 'Segoe UI'`;
+  ctx.fillStyle = 'rgba(0,200,180,0.55)';
+  ctx.fillText('TAP to pulse your lure', W/2, instY);
+  ctx.fillText('Pulse orbs 2–3× to ripen them', W/2, instY+20);
+  ctx.fillText('Ripe orbs fly to your jaw', W/2, instY+40);
+  ctx.fillText('Avoid DARK orbs — detonation!', W/2, instY+60);
+
+  // Tap to start
+  const pulse = Math.sin(frame*0.08)*0.3+0.7;
+  ctx.font = `bold 20px 'Segoe UI'`;
+  ctx.fillStyle = `rgba(0,255,200,${pulse})`;
+  ctx.shadowColor = '#00ffc8';
+  ctx.shadowBlur = 12*pulse;
+  ctx.fillText('TAP TO START', W/2, H*0.86);
+  ctx.shadowBlur = 0;
+
+  // Best score
+  if(bestScore > 0) {
+    ctx.font = `13px 'Segoe UI'`;
+    ctx.fillStyle = 'rgba(255,200,0,0.6)';
+    ctx.fillText('Best: '+bestScore, W/2, H*0.92);
+  }
+
+  // Challenge
+  if(challengeTarget > 0) {
+    ctx.font = `13px 'Segoe UI'`;
+    ctx.fillStyle = 'rgba(255,200,0,0.8)';
+    ctx.fillText('Beat the challenge: '+challengeTarget, W/2, H*0.96);
+  }
+}
+
+function drawGameOver() {
+  // Dark overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.72)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign = 'center';
+
+  // GAME OVER
+  ctx.font = `bold 36px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = '#ff4466';
+  ctx.shadowColor = '#ff4466';
+  ctx.shadowBlur = 16;
+  ctx.fillText('GAME OVER', W/2, H*0.3);
+  ctx.shadowBlur = 0;
+
+  // Score
+  ctx.font = `bold 64px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = '#00ffc8';
+  ctx.shadowColor = '#00ffc8';
+  ctx.shadowBlur = 20;
+  ctx.fillText(score, W/2, H*0.46);
+  ctx.shadowBlur = 0;
+
+  // Best
+  ctx.font = `15px 'Segoe UI'`;
+  ctx.fillStyle = 'rgba(255,200,0,0.8)';
+  ctx.fillText(score >= bestScore ? '✨ NEW BEST!' : 'BEST  '+bestScore, W/2, H*0.54);
+
+  // Phase reached
+  ctx.font = `12px 'Segoe UI'`;
+  ctx.fillStyle = 'rgba(0,200,180,0.5)';
+  ctx.fillText('Phase: '+getPhase().name, W/2, H*0.6);
+
+  // Tap to retry
+  const pulse = Math.sin(frame*0.1)*0.35+0.65;
+  ctx.font = `bold 22px 'Segoe UI'`;
+  ctx.fillStyle = `rgba(0,255,200,${pulse})`;
+  ctx.shadowColor = '#00ffc8';
+  ctx.shadowBlur = 10*pulse;
+  ctx.fillText('TAP TO RETRY', W/2, H*0.73);
+  ctx.shadowBlur = 0;
+
+  // Share button area
+  ctx.fillStyle = 'rgba(0,255,200,0.12)';
+  ctx.beginPath();
+  ctx.roundRect(W/2-70, H*0.79, 140, 36, 18);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,255,200,0.35)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.font = `13px 'Segoe UI'`;
+  ctx.fillStyle = 'rgba(0,255,200,0.8)';
+  ctx.fillText('⇧ Share Score', W/2, H*0.79+23);
+}
+
+// ── INPUT ─────────────────────────────────────────────────────────────────────
+let lastTap = 0;
+const RETRY_DELAY = 200;
+
+function onTap(x, y) {
+  const now = Date.now();
+
+  if(state === 'start') {
+    state = 'playing';
+    initGame();
+    return;
+  }
+
+  if(state === 'gameover') {
+    if(now - lastTap < RETRY_DELAY) return;
+    // Check share button
+    const shareY = H*0.79;
+    if(y >= shareY && y <= shareY+36 && x >= W/2-70 && x <= W/2+70) {
+      shareScore();
+      return;
+    }
+    state = 'playing';
+    initGame();
+    lastTap = now;
+    return;
+  }
+
+  if(state === 'playing') {
+    firePulse(x, y);
+    lastTap = now;
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  onTap((e.clientX - rect.left)*scaleX, (e.clientY - rect.top)*scaleY);
+}, { passive: false });
+
+document.addEventListener('keydown', (e) => {
+  if(e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    onTap(W/2, H/2);
+  }
+});
+
+// ── SHARE ─────────────────────────────────────────────────────────────────────
+function shareScore() {
+  const url = `https://balinti.github.io/abyssal-gulp/?target=${score}`;
+  const text = `I scored ${score} in Abyssal Gulp! Can you beat me? 🎮🐟`;
+  if(navigator.share) {
+    navigator.share({ title:'Abyssal Gulp', text, url }).catch(()=>{});
+  } else {
+    navigator.clipboard.writeText(text+'\n'+url).then(()=>{
+      showToast('Copied to clipboard!');
+    }).catch(()=>{
+      showToast('Share: '+url);
+    });
+  }
+}
+
+function showToast(msg) {
+  const toast = document.getElementById('toast');
+  toast.textContent = msg;
+  toast.classList.add('show');
+  setTimeout(()=>toast.classList.remove('show'), 2500);
+}
+
+// ── LOOP ──────────────────────────────────────────────────────────────────────
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+initSpecks();
+initLureRest();
+lure.x = lure.restX;
+lure.y = lure.restY;
+loop();
+
+})();
+</script>
+</body>
+</html>
